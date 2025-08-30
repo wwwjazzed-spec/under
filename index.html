@@ -1,0 +1,555 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>STARFALL: Echoes of Aster — Prototype 2</title>
+<style>
+  html,body{margin:0;background:#0a0d12;color:#e8f1ff;font-family:system-ui,Segoe UI,Arial}
+  #game{display:block;margin:0 auto;background:#0a0d12;image-rendering:pixelated}
+  #help{max-width:980px;margin:6px auto 10px;padding:8px 12px;background:#0e1420;border:1px solid #20304d;border-radius:8px}
+  code{background:#121a28;padding:2px 6px;border-radius:4px}
+  a{color:#a8c8ff}
+</style>
+</head>
+<body>
+<canvas id="game" width="960" height="540"></canvas>
+<div id="help">
+  <b>Controls</b> — Keyboard: <code>WASD/Arrows</code> move, <code>Enter / Z / X</code> confirm, <code>C / Backspace</code> cancel, <code>Space</code> menu.  
+  PS Controller: D-Pad/Left stick move, <code>✕</code> confirm, <code>○</code> cancel, <code>□</code> defend, <code>△</code> skill, <code>Options</code> menu.
+</div>
+
+<script>
+/* ============================================================
+  STARFALL: Echoes of Aster — Deltarune-inspired prototype
+  Original pixel sprites + tiles (drawn from matrices)
+  Overworld (NPCs, dialog) + Battle (ACT/FIGHT/ITEM/SPARE,
+  bullet-dodge soul box with patterns, leveling, gold/exp).
+  PS controller support. Single file, no libraries.
+============================================================ */
+
+// ---------- Canvas ----------
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+// ---------- RNG ----------
+function mulberry32(a){return function(){var t=a+=0x6D2B79F5;t=Math.imul(t^t>>>15,t|1);t^=t+Math.imul(t^t>>>7,t|61);return((t^t>>>14)>>>0)/4294967296;}}
+const rng = mulberry32(1337);
+function rand(min,max){return min + (max-min)*rng();}
+function irand(min,max){return Math.floor(rand(min,max+1));}
+function chance(p){return rng()<p;}
+
+// ---------- Input (keyboard + PS controller) ----------
+const keys = new Set();
+addEventListener('keydown', e=>{ keys.add(e.key.toLowerCase()); if (["ArrowUp","ArrowDown","ArrowLeft","ArrowRight"," "].includes(e.key)) e.preventDefault(); });
+addEventListener('keyup', e=> keys.delete(e.key.toLowerCase()));
+let gpIndex = null;
+addEventListener('gamepadconnected', e=>{ gpIndex = e.gamepad.index; });
+
+function readPad(){
+  const pads = navigator.getGamepads?.()||[];
+  const gp = pads[gpIndex ?? 0];
+  if(!gp) return null;
+  const b=i=>gp.buttons[i]?.pressed;
+  const ax=i=>gp.axes[i]||0;
+  return {
+    up: b(12)||(ax(1)<-0.4),
+    down: b(13)||(ax(1)> 0.4),
+    left: b(14)||(ax(0)<-0.4),
+    right:b(15)||(ax(0)> 0.4),
+    confirm:b(0), cancel:b(1), defend:b(2), skill:b(3), menu:b(9)||b(4)||b(5)
+  };
+}
+function inputState(){
+  const p=readPad();
+  return {
+    up: keys.has('arrowup')||keys.has('w')||p?.up,
+    down: keys.has('arrowdown')||keys.has('s')||p?.down,
+    left: keys.has('arrowleft')||keys.has('a')||p?.left,
+    right: keys.has('arrowright')||keys.has('d')||p?.right,
+    confirm: keys.has('enter')||keys.has('z')||keys.has('x')||p?.confirm,
+    cancel: keys.has('c')||keys.has('backspace')||p?.cancel,
+    defend: keys.has('q')||p?.defend,
+    skill: keys.has('e')||p?.skill,
+    menu: keys.has(' ')||p?.menu
+  };
+}
+
+// ---------- Pixel Sprite System ----------
+/* We define 1s/0s matrices for tiny 16x20 sprites and tint them.
+   Each "frame" is a matrix; animations swap frames. */
+function makeSpriteFromMatrix(mat, scale=2, fg="#b8e1ff", bg=null){
+  const w = mat[0].length, h = mat.length;
+  const off = document.createElement('canvas');
+  off.width = w*scale; off.height = h*scale;
+  const octx = off.getContext('2d');
+  for(let y=0;y<h;y++){
+    for(let x=0;x<w;x++){
+      const v = mat[y][x];
+      if(v && fg){ octx.fillStyle=fg; octx.fillRect(x*scale,y*scale,scale,scale); }
+      else if(bg){ octx.fillStyle=bg; octx.fillRect(x*scale,y*scale,scale,scale); }
+    }
+  }
+  return off;
+}
+function drawSprite(img, x,y, flip=false){
+  ctx.save();
+  if(flip){ ctx.scale(-1,1); ctx.drawImage(img, -x-img.width, y); }
+  else ctx.drawImage(img, x,y);
+  ctx.restore();
+}
+
+// Player frames (front/back/side; 2 frames walk)
+const H = {
+front1: [
+"0001111110000",
+"0011111111000",
+"0011111111000",
+"0011100111000",
+"0001100010000",
+"0001100010000",
+"0011111111000",
+"0010011001000",
+"0011111111000",
+"0110011001100",
+"1100010000110",
+"1100010000110",
+"1100111100110",
+"0100111100100",
+"0000100100000",
+"0001100110000",
+"0011000011000",
+"0010000001000",
+"0110000001100",
+"0000000000000",
+].map(r=>[...r].map(c=>+c)),
+front2: [
+"0001111110000",
+"0011111111000",
+"0011111111000",
+"0011100111000",
+"0001100010000",
+"0001100010000",
+"0011111111000",
+"0010011001000",
+"0011111111000",
+"0110011001100",
+"1100010000110",
+"1100010000110",
+"1100111100110",
+"0100111100100",
+"0000100100000",
+"0011000011000",
+"0010000001000",
+"0011000011000",
+"0000000000000",
+"0000000000000",
+].map(r=>[...r].map(c=>+c)),
+back1: [
+"0001111110000",
+"0011111111000",
+"0011111111000",
+"0011000011000",
+"0001000010000",
+"0001000010000",
+"0011111111000",
+"0010111101000",
+"0011111111000",
+"0110011001100",
+"1100010000110",
+"1100010000110",
+"1100010000110",
+"0100111100100",
+"0000100100000",
+"0001100110000",
+"0011000011000",
+"0010000001000",
+"0110000001100",
+"0000000000000",
+].map(r=>[...r].map(c=>+c)),
+side1: [
+"0001111110000",
+"0011111111000",
+"0011111111000",
+"0011100111000",
+"0001100010000",
+"0001100010000",
+"0011111111000",
+"0010011001000",
+"0011111111000",
+"0110011001100",
+"1100010000110",
+"1100010000110",
+"1100111100110",
+"0100111100100",
+"0000011110000",
+"0000110011000",
+"0000010001000",
+"0000010001000",
+"0000110011000",
+"0000000000000",
+].map(r=>[...r].map(c=>+c)),
+side2: [
+"0001111110000",
+"0011111111000",
+"0011111111000",
+"0011100111000",
+"0001100010000",
+"0001100010000",
+"0011111111000",
+"0010011001000",
+"0011111111000",
+"0110011001100",
+"1100010000110",
+"1100010000110",
+"1100111100110",
+"0100111100100",
+"0000011110000",
+"0000010001000",
+"0000110011000",
+"0000010001000",
+"0000010001000",
+"0000000000000",
+].map(r=>[...r].map(c=>+c)),
+};
+
+const PLAYER_SPRITES = {
+  down:  [makeSpriteFromMatrix(H.front1,3,"#9bd0ff"), makeSpriteFromMatrix(H.front2,3,"#9bd0ff")],
+  up:    [makeSpriteFromMatrix(H.back1,3,"#9bd0ff"),  makeSpriteFromMatrix(H.front2,3,"#9bd0ff")],
+  right: [makeSpriteFromMatrix(H.side1,3,"#9bd0ff"),  makeSpriteFromMatrix(H.side2,3,"#9bd0ff")],
+  left:  [makeSpriteFromMatrix(H.side1,3,"#9bd0ff"),  makeSpriteFromMatrix(H.side2,3,"#9bd0ff")],
+};
+function drawPlayer(px,py,dir,walkTime){
+  const frames = PLAYER_SPRITES[dir]; const idx = Math.floor(walkTime*6)%2;
+  const img = frames[idx];
+  drawSprite(img, px- img.width/2, py- img.height+6, dir==="left");
+}
+
+// NPC sprite (simple cap + robe)
+function makeNPC(color){ 
+  const base = H.front1.map(r=>r.slice());
+  return makeSpriteFromMatrix(base,3,color);
+}
+const NPC_SPR = {
+  warden: makeNPC("#ffd164"),
+  chorus: makeNPC("#a9f7a1"),
+  scholar: makeNPC("#d6c0ff")
+};
+
+// Enemy sprites (abstract “echoes”)
+function makeBlobSprite(r, col){
+  const off = document.createElement('canvas');
+  off.width = off.height = r*2+4;
+  const o = off.getContext('2d');
+  o.fillStyle = col;
+  o.beginPath(); o.arc(r+2,r+2,r,0,Math.PI*2); o.fill();
+  o.fillStyle = "#ffffff22"; o.fillRect(2,2,r*1.2,3);
+  return off;
+}
+
+// Tiles
+const TILE=32;
+const TILESET = {
+  floor: (()=>{ const c=document.createElement('canvas'); c.width=c.height=TILE; const k=c.getContext('2d'); k.fillStyle="#0f1622"; k.fillRect(0,0,TILE,TILE); for(let i=0;i<24;i++){k.fillStyle="#0c1220"; k.fillRect(irand(0,TILE-2),irand(0,TILE-2),2,2);} return c;})(),
+  grass: (()=>{ const c=document.createElement('canvas'); c.width=c.height=TILE; const k=c.getContext('2d'); k.fillStyle="#0f1b18"; k.fillRect(0,0,TILE,TILE); for(let i=0;i<28;i++){k.fillStyle="#1f3a32"; k.fillRect(irand(0,TILE-1),irand(0,TILE-1),1,1);} return c;})(),
+  wall:  (()=>{ const c=document.createElement('canvas'); c.width=c.height=TILE; const k=c.getContext('2d'); k.fillStyle="#d8d6cf"; k.fillRect(0,0,TILE,TILE); k.fillStyle="#c6c3bb"; k.fillRect(0,TILE-6,TILE,6); return c;})(),
+  gate:  (()=>{ const c=document.createElement('canvas'); c.width=c.height=TILE; const k=c.getContext('2d'); k.fillStyle="#3c4c6a"; k.fillRect(0,0,TILE,TILE); k.fillStyle="#5b6f97"; for(let y=2;y<TILE;y+=6){k.fillRect(2,y,TILE-4,2);} return c;})()
+};
+function drawTile(img, x,y){ ctx.drawImage(img, x, y); }
+
+// ---------- Lore ----------
+const LORE = {
+  title: "STARFALL: Echoes of Aster",
+  hook:  "A comet shattered; its echoes became emotions. Some grew into monsters.",
+  arc:   ["Find Aster shards","Decide the fate of echoes","Face the Null, fear’s empty song"]
+};
+
+// ---------- World ----------
+const world = { w: 40, h: 22, data: [] }; // 0=floor,1=wall,2=grass,3=gate
+(function build(){
+  for(let y=0;y<world.h;y++){
+    for(let x=0;x<world.w;x++){
+      let t = (x===0||y===0||x===world.w-1||y===world.h-1)?1: (chance(0.06)?2:0);
+      world.data.push(t);
+    }
+  }
+  // simple rooms and a gate
+  const rect=(x0,y0,w,h,val)=>{ for(let y=y0;y<y0+h;y++) for(let x=x0;x<x0+w;x++) world.data[y*world.w+x]=val; };
+  rect(8,4,18,1,1); rect(8,4,1,11,1); rect(25,4,1,7,1); rect(15,10,11,1,1);
+  rect(20,1,1,7,3); // gate column
+  world.data[10*world.w+25]=0; // gap
+})();
+function tileAt(tx,ty){ return world.data[ty*world.w+tx]??1; }
+function blocked(tx,ty){ return tileAt(tx,ty)===1 || tileAt(tx,ty)===3; }
+function drawMap(cam){
+  for(let y=0;y<world.h;y++){
+    for(let x=0;x<world.w;x++){
+      const t = tileAt(x,y), px=x*TILE-cam.x, py=y*TILE-cam.y;
+      drawTile(t===1?TILESET.wall:t===2?TILESET.grass:t===3?TILESET.gate:TILESET.floor, px,py);
+    }
+  }
+}
+
+// ---------- Entities ----------
+const player = { x:TILE*5, y:TILE*8, dir:"down", hp:30, hpMax:30, atk:6, def:2, gold:0, exp:0, level:1, walkTime:0, alive:true };
+const camera = { x:0, y:0 };
+const npcs = [
+  {x:TILE*6, y:TILE*6, spr:NPC_SPR.warden, name:"Lyra (Warden)", lines:[
+    "Shh. Hear that tremble? A shard is awake near the east gate.",
+    "Wardens bind echoes. The Chorus frees them. What will you do?"
+  ]},
+  {x:TILE*17, y:TILE*6, spr:NPC_SPR.chorus, name:"Chord (Chorus)", lines:[
+    "We sing memories back into shape.",
+    "If fear bites you, keep moving in a rhythm. Fear misses beats."
+  ]},
+  {x:TILE*28, y:TILE*12, spr:NPC_SPR.scholar, name:"Archivist", lines:[
+    "Your locket hums near strong feelings.",
+    "Bring me stardust and I'll trade knowledge."
+  ]},
+];
+const roamers = [
+  {x:TILE*13,y:TILE*11,vx:18,vy:0, name:"Glimp", blob:makeBlobSprite(14,"#ff6c86"), base:{hp:16, atk:4, def:1, gold:7, exp:9}},
+  {x:TILE*18,y:TILE*15,vx:-12,vy:0, name:"Nullling", blob:makeBlobSprite(16,"#a779ff"), base:{hp:20, atk:5, def:2, gold:10, exp:12}}
+];
+function dist(a,b){ const dx=a.x-b.x, dy=a.y-b.y; return Math.hypot(dx,dy); }
+
+// ---------- State machine ----------
+let state="overworld"; // dialog, battle
+let dialogBox=null;
+let battle=null;
+let t=0; let last=performance.now();
+
+// ---------- Helpers ----------
+function moveEntity(ent,dx,dy,dt){
+  const speed=120; const nx=ent.x+dx*speed*dt, ny=ent.y+dy*speed*dt; const half=10;
+  const coll=(x,y)=> blocked(Math.floor(x/TILE),Math.floor(y/TILE));
+  if(!(coll(nx-half,ent.y)||coll(nx+half,ent.y)||coll(nx,ent.y-half)||coll(nx,ent.y+half))) ent.x=nx;
+  if(!(coll(ent.x,ny-half)||coll(ent.x,ny+half)||coll(ent.x-half,ny)||coll(ent.x+half,ny))) ent.y=ny;
+}
+
+// ---------- Dialog ----------
+function startDialog(npc){ state="dialog"; dialogBox={npc,i:0}; }
+function drawDialog(){
+  drawMap(camera);
+  for(const n of npcs) drawSprite(n.spr, n.x-camera.x-26, n.y-camera.y-56);
+  drawPlayer(player.x-camera.x, player.y-camera.y, player.dir, player.walkTime);
+  uiBox(40, canvas.height-170, canvas.width-80, 130);
+  uiText(dialogBox.npc.name, 60, canvas.height-146, 22, "#ffd164");
+  uiText(dialogBox.npc.lines[dialogBox.i], 60, canvas.height-116, 20, "#fff");
+  uiText("Confirm: continue,  Cancel: close", 60, canvas.height-78, 14, "#9fb0cc");
+}
+function progressDialog(inp){
+  if(inp.confirm){ dialogBox.i++; if(dialogBox.i>=dialogBox.npc.lines.length){ dialogBox=null; state="overworld"; } }
+  if(inp.cancel){ dialogBox=null; state="overworld"; }
+}
+
+// ---------- Battle (Deltarune-style menu + soul box) ----------
+const MENU=["FIGHT","ACT","ITEM","SPARE"];
+function startBattle(roamer){
+  state="battle";
+  const e = structuredClone(roamer.base); e.name=roamer.name; e.hpMax=e.hp;
+  battle = {
+    enemy:e, art:roamer.blob, turn:"player", msg:${e.name} materializes!, menuIndex:0,
+    soul:{x:480,y:330, w:300,h:120, sx:480, sy:330, hpShake:0},
+    bullets:[], timer:0, phase:0, invul:0
+  };
+}
+function drawBattle(){
+  // background bands
+  ctx.fillStyle="#0b0e13"; ctx.fillRect(0,0,canvas.width,canvas.height);
+  ctx.fillStyle="#101828"; ctx.fillRect(0,0,canvas.width,260);
+  // Enemy & stats
+  const e=battle.enemy;
+  ctx.drawImage(battle.art, canvas.width-260, 120- battle.art.height/2);
+  uiText(e.name, canvas.width-360, 32, 24, "#ffd7dc");
+  uiText(HP ${e.hp}/${e.hpMax}, canvas.width-360, 60, 16, "#ffd7dc");
+
+  // Player stats line
+  uiBox(40, canvas.height-160, canvas.width-80, 120);
+  uiText(HP ${player.hp}/${player.hpMax}   LV ${player.level}   Gold ${player.gold}   EXP ${player.exp}, 60, canvas.height-132, 18, "#cfe7ff");
+
+  // Menu
+  for(let i=0;i<MENU.length;i++){
+    const x=70+i*170, y=canvas.height-100; uiText(MENU[i], x, y, 22, i===battle.menuIndex?"#fff":"#9ab"); if(i===battle.menuIndex) uiText("▲",x-18,y,18,"#fff");
+  }
+  // Message
+  uiText(battle.msg, 60, 270, 20, "#fff");
+
+  // Soul box
+  const B=battle.soul; ctx.strokeStyle="#7aa0ff"; ctx.lineWidth=3; roundedRect(B.x-B.w/2, B.y-B.h/2, B.w,B.h,10,true);
+  // Heart (soul)
+  ctx.save();
+  ctx.translate(B.sx, B.sy);
+  const heartShake = battle.invul>0 ? Math.sin(t*40)*2 : 0;
+  ctx.translate(heartShake,0);
+  drawHeart(0,0,10, battle.invul>0?"#ffdcdc":"#ff6e79");
+  ctx.restore();
+
+  // Bullets
+  ctx.fillStyle="#fff";
+  for(const b of battle.bullets){ ctx.beginPath(); ctx.arc(b.x,b.y, b.r,0,Math.PI*2); ctx.fill(); }
+}
+function battleUpdate(inp, dt){
+  const e=battle.enemy, B=battle.soul;
+  // menu nav
+  if(turnIs("player")){
+    if(stepCooldown(0.12) && (inp.left||inp.right)){
+      if(inp.left) battle.menuIndex=(battle.menuIndex+MENU.length-1)%MENU.length;
+      if(inp.right) battle.menuIndex=(battle.menuIndex+1)%MENU.length;
+    }
+    if(inp.confirm && stepCooldown(0.18)){
+      const choice = MENU[battle.menuIndex];
+      if(choice==="FIGHT"){
+        const dmg = Math.max(1, Math.floor(player.atk + rng()*3 - e.def));
+        e.hp=Math.max(0,e.hp-dmg);
+        battle.msg=You slash for ${dmg}!;
+        endPlayerTurn();
+      }else if(choice==="ACT"){
+        if(chance(0.5)){ battle.msg="You hum a steady note. The echo falters."; e.atk=Math.max(1,e.atk-1); }
+        else battle.msg="You analyze the echo’s rhythm. (No effect)";
+        endPlayerTurn();
+      }else if(choice==="ITEM"){
+        if(player.hp<player.hpMax){ const heal=10; player.hp=Math.min(player.hpMax,player.hp+heal); battle.msg=You sip Locket Tonic (+${heal}); } else battle.msg="HP is full.";
+        endPlayerTurn();
+      }else if(choice==="SPARE"){
+        if(e.hp <= Math.floor(e.hpMax*0.35)){ battle.msg=You spare ${e.name}.; concludeBattle(true,true); return; }
+        else { battle.msg=${e.name} is not ready to be spared.; endPlayerTurn(); }
+      }
+    }
+  }
+
+  // enemy turn => bullet phase
+  if(e.hp<=0){ battle.msg=${e.name} dissolves.; concludeBattle(true,false); return; }
+
+  if(turnIs("enemy")){
+    if(battle.timer<=0){ // set up a pattern
+      battle.phase = (battle.phase+1)%3;
+      battle.timer = 4.5;
+      battle.bullets.length=0;
+      battle.msg = ["A bouncing beat!","A spiral of whispers!","A raining staccato!"][battle.phase];
+    }else{
+      battle.timer -= dt;
+      spawnPattern(battle.phase, B);
+      moveBullets(dt, B);
+      // move soul (player) inside the box
+      const sp = 160; let dx=(inp.right?1:0)-(inp.left?1:0), dy=(inp.down?1:0)-(inp.up?1:0);
+      if(dx||dy){ const L=Math.hypot(dx,dy); dx/=L; dy/=L; B.sx = clamp(B.sx + dx*sp*dt, B.x-B.w/2+10, B.x+B.w/2-10); B.sy = clamp(B.sy + dy*sp*dt, B.y-B.h/2+10, B.y+B.h/2-10); player.walkTime+=dt; }
+      // collisions
+      if(battle.invul>0) battle.invul-=dt;
+      for(const b of battle.bullets){
+        if(b.dead) continue;
+        const d = Math.hypot(B.sx-b.x, B.sy-b.y);
+        if(d < 10 + b.r && battle.invul<=0){
+          const dmg = Math.max(1, Math.floor(e.atk + rng()*1.5 - player.def));
+          player.hp=Math.max(0,player.hp-dmg);
+          battle.invul=0.9;
+          battle.msg=${e.name} hits for ${dmg}!;
+          if(player.hp<=0){ state="overworld"; player.alive=false; return; }
+        }
+      }
+      if(battle.timer<=0){ // phase end
+        battle.turn="player"; battle.bullets.length=0; B.sx=B.x; B.sy=B.y;
+      }
+    }
+  }
+}
+function spawnPattern(phase,B){
+  // spawn a few bullets per frame; keep counts modest
+  if(phase===0 && chance(0.20)){ // bouncing horizontal
+    const y= irand(B.y-B.h/2+14, B.y+B.h/2-14);
+    battle.bullets.push({x:B.x-B.w/2+4, y, vx:150, vy:0, r:5});
+    battle.bullets.push({x:B.x+B.w/2-4, y, vx:-150, vy:0, r:5});
+  }else if(phase===1 && chance(0.16)){ // spiral from center
+    const ang = rand(0,Math.PI*2);
+    const s = 70 + rand(0,40);
+    battle.bullets.push({x:B.x, y:B.y, vx:Math.cos(ang)*s, vy:Math.sin(ang)*s, r:4});
+  }else if(phase===2 && chance(0.25)){ // rain
+    const x = irand(B.x-B.w/2+14, B.x+B.w/2-14);
+    battle.bullets.push({x, y:B.y-B.h/2+4, vx:0, vy:180, r:4});
+  }
+}
+function moveBullets(dt,B){
+  for(const b of battle.bullets){
+    b.x += b.vx*dt; b.y += b.vy*dt;
+    if(b.x < B.x-B.w/2 || b.x > B.x+B.w/2 || b.y < B.y-B.h/2 || b.y > B.y+B.h/2) b.dead=true;
+  }
+  battle.bullets = battle.bullets.filter(b=>!b.dead);
+}
+function endPlayerTurn(){ battle.turn="enemy"; }
+function turnIs(who){ return battle.turn===who; }
+function concludeBattle(victory, spared){
+  if(victory){
+    const e=battle.enemy;
+    if(!spared){ player.exp+=e.exp; player.gold+=e.gold; }
+    else { player.exp+=Math.floor(e.exp*0.7); player.gold+=Math.floor(e.gold*0.7); }
+    if(player.exp >= player.level*20){ player.level++; player.exp=0; player.hpMax+=5; player.atk+=1; player.def+=1; player.hp=player.hpMax; }
+  }
+  // remove nearest roamer
+  roamers.sort((a,b)=>dist(player,a)-dist(player,b)); if(roamers.length) roamers.shift();
+  battle=null; state="overworld";
+}
+let _lastStep=0;
+function stepCooldown(sec){ const n=performance.now(); if(n-_lastStep>sec*1000){ _lastStep=n; return true; } return false; }
+
+// ---------- UI ----------
+function uiText(txt,x,y,size=18,color="#fff"){ ctx.fillStyle=color; ctx.font=${size}px 'Trebuchet MS', system-ui; ctx.textBaseline="top"; ctx.fillText(txt,x,y); }
+function uiBox(x,y,w,h){ ctx.save(); ctx.fillStyle="#101828"; ctx.strokeStyle="#5a77a6"; ctx.lineWidth=2; roundedRect(x,y,w,h,10); ctx.restore(); }
+function roundedRect(x,y,w,h,r,strokeOnly=false){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); strokeOnly?ctx.stroke():(ctx.fill(),ctx.stroke()); }
+function drawHeart(x,y,r,color="#ff6e79"){ ctx.fillStyle=color; ctx.beginPath(); ctx.moveTo(x,y+r); ctx.arc(x-r/2,y,r/2,Math.PI,0); ctx.arc(x+r/2,y,r/2,Math.PI,0); ctx.lineTo(x,y+r*2); ctx.closePath(); ctx.fill(); }
+function clamp(v,a,b){ return Math.max(a,Math.min(b,v)); }
+
+// ---------- Loop ----------
+function tick(now){
+  const dt=Math.min(0.033,(now-last)/1000); last=now; t+=dt;
+  const inp=inputState();
+
+  // Clear
+  ctx.fillStyle="#0a0d12"; ctx.fillRect(0,0,canvas.width,canvas.height);
+
+  if(state==="overworld"){
+    // movement
+    let dx=(inp.right?1:0)-(inp.left?1:0), dy=(inp.down?1:0)-(inp.up?1:0);
+    if(dx||dy){ const L=Math.hypot(dx,dy); dx/=L; dy/=L; moveEntity(player,dx,dy,dt); player.walkTime+=dt; }
+    // camera
+    camera.x = player.x - canvas.width/2; camera.y = player.y - canvas.height/2 + 60;
+    // update roamers
+    for(const r of roamers){
+      r.x += r.vx*dt; r.y += r.vy*dt;
+      const tx=Math.floor(r.x/TILE), ty=Math.floor(r.y/TILE);
+      if(blocked(tx,ty)){ r.vx*=-1; r.vy*=-1; }
+      if(chance(0.01)){ const a=rand(0,Math.PI*2); r.vx=Math.cos(a)*20; r.vy=Math.sin(a)*20; }
+      if(Math.hypot(r.x-player.x, r.y-player.y)<22){ startBattle(r); break; }
+    }
+    // draw
+    drawMap(camera);
+    for(const n of npcs) drawSprite(n.spr, n.x-camera.x-26, n.y-camera.y-56);
+    for(const r of roamers) ctx.drawImage(r.blob, r.x - camera.x - r.blob.width/2, r.y - camera.y - r.blob.height/2);
+    drawPlayer(player.x-camera.x, player.y-camera.y, player.dir = dx>0?"right":dx<0?"left":dy<0?"up":"down", player.walkTime);
+    // NPC talk hint + interaction
+    for(const n of npcs){
+      if(Math.hypot(player.x-n.x, player.y-n.y)<28){
+        uiText("Confirm: Talk",16,60,14,"#9fb0cc");
+        if(inp.confirm) { startDialog(n); break; }
+      }
+    }
+    // HUD
+    uiText(${LORE.title}, canvas.width-360, 12, 18, "#7fb8ff");
+    uiText(HP ${player.hp}/${player.hpMax}   Gold ${player.gold}   LV ${player.level}, 16, 12, 18, "#cfe7ff");
+
+  }else if(state==="dialog"){
+    drawDialog(); progressDialog(inp);
+
+  }else if(state==="battle"){
+    battleUpdate(inp, dt); drawBattle();
+  }
+
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+
+// ---------- Resize ----------
+function fit(){ const s = Math.min(innerWidth/960, innerHeight/540); canvas.style.width=960*s+"px"; canvas.style.height=540*s+"px"; }
+addEventListener('resize', fit); fit();
+</script>
+</body>
+</html>
